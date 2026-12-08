@@ -434,6 +434,8 @@
     .btn[disabled] { opacity: 0.45; cursor: not-allowed; transform: none; box-shadow: none; }
     .btn.disabled { opacity: 0.45; pointer-events: none; }
     #ws-start { width: 100%; }
+    .btn-quiet { width: 100%; margin-top: 8px; background: transparent; color: var(--text-muted); border-color: var(--border); }
+    .btn-quiet:hover { color: var(--text); }
     .ws-hint { color: var(--text-muted); font-size: 0.85rem; margin-top: 8px; min-height: 1.2em; }
 
     .ws-steps { list-style: none; margin-top: 18px; display: grid; gap: 8px; }
@@ -648,6 +650,7 @@
               Sign &amp; prepare install
             </button>
             <div class="ws-hint" id="ws-start-hint"></div>
+            <button type="button" class="btn btn-quiet" id="ws-cancel" hidden>Cancel</button>
 
             <ol class="ws-steps" id="ws-steps" hidden></ol>
             <div class="ws-error" id="ws-error" role="alert" hidden></div>
