@@ -29,7 +29,12 @@
   var TOKEN_KEY = "websigner.token";
   var REPO_KEY = "websigner.repo";
 
-  var state = { ipa: null, p12: null, profile: null, busy: false };
+  var REQUEST_TIMEOUT_MS = 30000;           // one API call
+  var UPLOAD_TIMEOUT_MS = 15 * 60 * 1000;   // IPA upload incl. GitHub processing
+  var QUEUE_LIMIT_MS = 10 * 60 * 1000;      // no runner picked the job up
+  var SIGN_LIMIT_MS = 40 * 60 * 1000;       // sign.yml has timeout-minutes: 30
+
+  var state = { ipa: null, p12: null, profile: null, busy: false, abort: null, runId: null };
 
   function $(id) { return document.getElementById(id); }
 
@@ -40,7 +45,39 @@
     return e;
   }
 
-  function sleep(ms) { return new Promise(function (r) { setTimeout(r, ms); }); }
+  function cancelled() {
+    var e = new Error("Cancelled.");
+    e.cancelled = true;
+    return e;
+  }
+
+  // Resolves after ms, or rejects at once when the job is cancelled.
+  function sleep(ms) {
+    var ac = state.abort;
+    return new Promise(function (resolve, reject) {
+      if (ac && ac.signal.aborted) return reject(cancelled());
+      var t = setTimeout(resolve, ms);
+      if (ac) ac.signal.addEventListener("abort", function () { clearTimeout(t); reject(cancelled()); }, { once: true });
+    });
+  }
+
+  // fetch that gives up after timeoutMs and stops when the job is cancelled.
+  function fetchWithTimeout(url, opts, timeoutMs) {
+    var ac = new AbortController();
+    var job = state.abort;
+    var onJobAbort = function () { ac.abort(); };
+    if (job) job.signal.addEventListener("abort", onJobAbort, { once: true });
+    var t = setTimeout(function () { ac.abort(); }, timeoutMs);
+    opts = Object.assign({}, opts, { signal: ac.signal });
+    return fetch(url, opts).catch(function (e) {
+      if (job && job.signal.aborted) throw cancelled();
+      if (e.name === "AbortError") throw new Error("GitHub didn't answer within " + Math.round(timeoutMs / 1000) + "s. Check your connection and try again.");
+      throw e;
+    }).finally(function () {
+      clearTimeout(t);
+      if (job) job.signal.removeEventListener("abort", onJobAbort);
+    });
+  }
 
   function fmtBytes(n) {
     if (n < 1024) return n + " B";
@@ -419,8 +456,14 @@
 
   function token() { return $("ws-token").value.trim(); }
 
-  async function gh(method, path, body) {
-    var res = await fetch(API + path, {
+  function isTransient(e) {
+    if (e.cancelled) return false;
+    if (!e.status) return true; // network error or timeout
+    return e.status >= 500 || e.status === 429 || (e.status === 403 && /rate limit/i.test(e.message));
+  }
+
+  async function ghOnce(method, path, body) {
+    var res = await fetchWithTimeout(API + path, {
       method: method,
       headers: {
         "Accept": "application/vnd.github+json",
@@ -430,16 +473,30 @@
       },
       body: body === undefined ? undefined : (typeof body === "string" ? body : JSON.stringify(body)),
       cache: "no-store"
-    });
+    }, REQUEST_TIMEOUT_MS);
     if (res.status === 204) return null;
     var text = await res.text();
-    var data = text ? JSON.parse(text) : null;
+    var data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (e) { /* HTML error page from a proxy or outage */ }
     if (!res.ok) {
-      var err = new Error((data && data.message) || ("HTTP " + res.status));
+      var err = new Error((data && data.message) || ("GitHub answered HTTP " + res.status));
       err.status = res.status;
       throw err;
     }
     return data;
+  }
+
+  // GET and DELETE are safe to repeat, so they retry transient failures.
+  async function gh(method, path, body) {
+    var attempts = method === "GET" || method === "DELETE" ? 4 : 1;
+    for (var i = 1; ; i++) {
+      try {
+        return await ghOnce(method, path, body);
+      } catch (e) {
+        if (i >= attempts || !isTransient(e)) throw e;
+        await sleep(2000 * i);
+      }
+    }
   }
 
   // Upload with progress (fetch can't report upload progress).
@@ -458,7 +515,11 @@
         if (xhr.status >= 200 && xhr.status < 300) resolve(data);
         else reject(new Error((data && data.message) || ("HTTP " + xhr.status)));
       };
-      xhr.onerror = function () { reject(new Error("Network error during upload")); };
+      xhr.onerror = function () { reject(new Error("Network error during upload. Check your connection and try again.")); };
+      xhr.timeout = UPLOAD_TIMEOUT_MS;
+      xhr.ontimeout = function () { reject(new Error("The upload didn't finish within " + UPLOAD_TIMEOUT_MS / 60000 + " minutes. Try a faster connection or a smaller IPA.")); };
+      xhr.onabort = function () { reject(cancelled()); };
+      if (state.abort) state.abort.signal.addEventListener("abort", function () { xhr.abort(); }, { once: true });
       xhr.send(body);
     });
   }
@@ -531,6 +592,10 @@
     var repo, secretsStored = false, branchCreated = false, runUrl = null;
 
     state.busy = true;
+    state.abort = new AbortController();
+    state.runId = null;
+    $("ws-cancel").hidden = false;
+    $("ws-cancel").disabled = false;
     $("ws-error").hidden = true;
     $("ws-result").hidden = true;
     resetSteps();
@@ -549,9 +614,13 @@
         if (e.status === 404) throw new Error(".github/workflows/" + WORKFLOW + " isn't in " + repo.full_name + " on " + repo.default_branch + ".");
         throw e;
       }
-      var active = await gh("GET", base + "/actions/workflows/" + WORKFLOW + "/runs?per_page=5&status=in_progress");
-      var queued = await gh("GET", base + "/actions/workflows/" + WORKFLOW + "/runs?per_page=5&status=queued");
-      if (active.total_count + queued.total_count > 0) throw new Error("Another signing job is still running. Wait for it to finish, then try again.");
+      // queued, in_progress, waiting, pending, requested, action_required: all block the "websigner" concurrency group
+      var recent = await gh("GET", base + "/actions/workflows/" + WORKFLOW + "/runs?per_page=10");
+      var busyRun = recent.workflow_runs.filter(function (r) { return r.status !== "completed"; })[0];
+      if (busyRun) {
+        runUrl = busyRun.html_url;
+        throw new Error("Another signing job (" + busyRun.status.replace("_", " ") + ") is still open. Wait for it to finish, or cancel it on GitHub, then try again.");
+      }
       step("check", "done", repo.full_name);
 
       // 2. Secrets
@@ -619,12 +688,22 @@
       }
       if (!run) throw new Error("The workflow didn't start. Check that Actions are enabled for the repository.");
       runUrl = run.html_url;
+      state.runId = run.id;
       step("dispatch", "done");
 
-      // 5. Wait for signing
+      // 5. Wait for signing (bounded: a run that never gets a runner must not hang the page)
       current = "sign";
       step("sign", "active", "queued");
+      var signStarted = Date.now();
       while (run.status !== "completed") {
+        var elapsed = Date.now() - signStarted;
+        if (run.status === "action_required" || run.status === "waiting") {
+          throw new Error("The workflow run needs approval on GitHub before it can sign.");
+        }
+        if (run.status === "queued" && elapsed > QUEUE_LIMIT_MS) {
+          throw new Error("No GitHub runner picked up the job within " + QUEUE_LIMIT_MS / 60000 + " minutes. Check that Actions are enabled and not over quota.");
+        }
+        if (elapsed > SIGN_LIMIT_MS) throw new Error("Signing didn't finish within " + SIGN_LIMIT_MS / 60000 + " minutes.");
         await sleep(5000);
         run = await gh("GET", base + "/actions/runs/" + run.id);
         try {
@@ -650,9 +729,12 @@
         var waited = Math.round((Date.now() - started) / 1000);
         step("pages", "active", "waiting for GitHub Pages (" + waited + "s)");
         try {
-          var head = await fetch(manifestUrl + "?t=" + Date.now(), { method: "GET", cache: "no-store" });
+          var head = await fetchWithTimeout(manifestUrl + "?t=" + Date.now(), { method: "GET", cache: "no-store" }, 15000);
           if (head.ok) break;
-        } catch (e) { /* not there yet */ }
+        } catch (e) {
+          if (e.cancelled) throw e;
+          /* not there yet */
+        }
         if (!rebuildRequested && waited > 90) {
           rebuildRequested = true;
           gh("POST", base + "/pages/builds").catch(function () {});
@@ -664,8 +746,14 @@
       showInstall(jobId, manifestUrl, pagesBase, run.html_url);
     } catch (e) {
       step(current, "failed", e.message);
-      showError(e.message, runUrl);
+      showError(e.cancelled ? "Cancelled. Temporary secrets and the upload are being removed." : e.message, runUrl);
     } finally {
+      var stopRun = state.runId && state.abort.signal.aborted;
+      state.abort = null; // cleanup below must not be cancelled itself
+      $("ws-cancel").hidden = true;
+      if (stopRun) {
+        await gh("POST", "/repos/" + repo.full_name + "/actions/runs/" + state.runId + "/cancel").catch(function () {});
+      }
       // Clean up: secrets and the upload branch are only needed by the run.
       if (repo) {
         var cleanupBase = "/repos/" + repo.full_name;
@@ -779,6 +867,11 @@
       }
     });
     $("ws-start").addEventListener("click", start);
+    $("ws-cancel").addEventListener("click", function () {
+      if (!state.abort) return;
+      $("ws-cancel").disabled = true;
+      state.abort.abort();
+    });
     window.addEventListener("beforeunload", function (e) {
       if (state.busy) { e.preventDefault(); e.returnValue = ""; }
     });
