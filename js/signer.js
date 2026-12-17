@@ -28,6 +28,8 @@
   var JOB_ID_RE = /^[a-z0-9]{8,32}$/;
   var TOKEN_KEY = "websigner.token";
   var REPO_KEY = "websigner.repo";
+  var HISTORY_KEY = "websigner.history";
+  var HISTORY_MAX = 10;
 
   var REQUEST_TIMEOUT_MS = 30000;           // one API call
   var UPLOAD_TIMEOUT_MS = 15 * 60 * 1000;   // IPA upload incl. GitHub processing
@@ -794,6 +796,12 @@
     qr.make();
     $("ws-qr").innerHTML = qr.createSvgTag({ cellSize: 4, margin: 2, scalable: true });
     $("ws-result").hidden = false;
+    addHistory({
+      id: jobId,
+      name: $("ws-display-name").value.trim() || (state.ipa && state.ipa.name) || "App",
+      version: (state.ipa && state.ipa.version) || "",
+      date: fmtDate(new Date())
+    });
     $("ws-result").scrollIntoView({ behavior: "smooth", block: "center" });
   }
 
@@ -813,6 +821,40 @@
       $("ws-install-title").textContent = "This install link isn't available (yet).";
       $("ws-install-direct").classList.add("disabled");
     }
+  }
+
+  // ---------------------------------------------------------------------------
+  // Recently signed (this browser only; the install links themselves are public)
+  // ---------------------------------------------------------------------------
+
+  function loadHistory() {
+    try {
+      var list = JSON.parse(localStorage.getItem(HISTORY_KEY) || "[]");
+      return Array.isArray(list) ? list.filter(function (h) { return h && JOB_ID_RE.test(h.id); }) : [];
+    } catch (e) { return []; }
+  }
+
+  function addHistory(entry) {
+    var list = [entry].concat(loadHistory().filter(function (h) { return h.id !== entry.id; })).slice(0, HISTORY_MAX);
+    try { localStorage.setItem(HISTORY_KEY, JSON.stringify(list)); } catch (e) { /* storage unavailable */ }
+    renderHistory();
+  }
+
+  function renderHistory() {
+    var box = $("ws-history");
+    if (!box) return;
+    var list = loadHistory();
+    var ul = $("ws-history-list");
+    ul.textContent = "";
+    list.forEach(function (h) {
+      var li = el("li");
+      var a = el("a", null, h.name + (h.version ? " " + h.version : ""));
+      a.href = "?install=" + h.id;
+      li.appendChild(a);
+      li.appendChild(el("span", "ws-history-date", h.date || ""));
+      ul.appendChild(li);
+    });
+    box.hidden = list.length === 0;
   }
 
   // ---------------------------------------------------------------------------
@@ -876,6 +918,11 @@
       if (state.busy) { e.preventDefault(); e.returnValue = ""; }
     });
     loadSettings();
+    renderHistory();
+    $("ws-history-clear").addEventListener("click", function () {
+      try { localStorage.removeItem(HISTORY_KEY); } catch (e) { /* ignore */ }
+      renderHistory();
+    });
     refresh();
     handleInstallParam();
   }

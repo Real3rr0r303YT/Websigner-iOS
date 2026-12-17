@@ -84,6 +84,7 @@ The **Web Signer** section on the landing page lets you sign any IPA with your o
 
 ### Good to know
 
+- **Recently signed** under the sign button lists your last 10 install links (kept only in this browser's local storage; *Clear list* removes them).
 - Only one signing job can run at a time. The page refuses to start while another one is running.
 - Use an **Ad Hoc**, **Development** or **Enterprise** profile. App Store profiles can't be installed directly.
 - Maximum IPA size is about 95 MB, because the GitHub API accepts at most 100 MB per upload.
